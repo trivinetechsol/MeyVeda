@@ -156,6 +156,65 @@ class Mutex {
 
 export const bookingMutex = new Mutex();
 
+/**
+ * Database-level double-booking guard, run right after an appointment row is
+ * inserted. `bookingMutex` only serialises requests inside one server
+ * process; with several instances (or a video and an in-clinic slot at the
+ * same time, which are separate slot rows) two bookings for the same doctor,
+ * date and time could both pass the pre-insert checks.
+ *
+ * Once the new row is committed, any OTHER live appointment at the same time
+ * means this booking lost the race: it is removed again and the caller gets
+ * "Slot is no longer available". Whichever request checks last always sees
+ * the other row, so at most one booking survives.
+ */
+export async function releaseIfDoubleBooked(params: {
+  appointmentId: string;
+  practitionerId: string;
+  date: string;
+  time: string;
+}): Promise<boolean> {
+  const supabase = createClient();
+  // Used inside a PostgREST .or() filter, so only a plain UUID is allowed.
+  const safeId = /^[0-9a-f-]{36}$/i.test(params.practitionerId)
+    ? params.practitionerId
+    : "00000000-0000-0000-0000-000000000000";
+
+  const { data: others, error } = await supabase
+    .from("appointments")
+    .select("id")
+    .or(`practitioner_id.eq.${safeId},doctor_profile_id.eq.${safeId}`)
+    .eq("scheduled_date", params.date)
+    .eq("scheduled_time", params.time)
+    .neq("status", "cancelled")
+    .neq("id", params.appointmentId)
+    .limit(1);
+
+  if (error) {
+    // Can't verify: keep the booking (pre-insert checks already passed).
+    console.error("[booking] double-booking check failed:", error.message);
+    return false;
+  }
+  if (!others || others.length === 0) return false;
+
+  const { error: deleteError } = await supabase
+    .from("appointments")
+    .delete()
+    .eq("id", params.appointmentId);
+  if (deleteError) {
+    console.error("[booking] could not remove duplicate booking, cancelling it instead:", deleteError.message);
+    await supabase
+      .from("appointments")
+      .update({
+        status: "cancelled",
+        cancellation_reason: "Slot was booked by another patient at the same time",
+        cancelled_at: new Date().toISOString(),
+      })
+      .eq("id", params.appointmentId);
+  }
+  return true;
+}
+
 
 async function resolvePatientId(userId: string): Promise<string> {
   const supabase = createClient();
@@ -517,6 +576,21 @@ export class BookingRepository {
           .eq("id", params.slotId);
 
         throw new Error(appointmentInsertError.message);
+      }
+
+      const lostRace = await releaseIfDoubleBooked({
+        appointmentId: insertedAppointment.id,
+        practitionerId: params.practitionerId,
+        date: params.date,
+        time: formattedTime,
+      });
+      if (lostRace) {
+        await supabase
+          .from("slots")
+          .update({ status: "open" })
+          .eq("id", params.slotId)
+          .eq("status", "booked");
+        throw new Error("Slot is no longer available");
       }
 
       return { id: insertedAppointment.id };

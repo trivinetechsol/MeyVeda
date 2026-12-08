@@ -183,13 +183,22 @@ export async function getAuditLogsController(req: NextRequest) {
   try {
     const authUser = await requireAuth(req);
     const { searchParams } = req.nextUrl;
-    const data = await AdminService.getAuditLogs(authUser, {
-      module: searchParams.get("module") || undefined,
-      actorUserId: searchParams.get("actorUserId") || undefined,
+    const isoOrUndefined = (value: string | null) =>
+      value && !Number.isNaN(new Date(value).getTime()) ? new Date(value).toISOString() : undefined;
+    const uuid = searchParams.get("actorUserId");
+    const page = Number(searchParams.get("page"));
+    const pageSize = Number(searchParams.get("pageSize"));
+    const { rows, total } = await AdminService.getAuditLogs(authUser, {
+      module: searchParams.get("module")?.slice(0, 50) || undefined,
+      actorUserId: uuid && /^[0-9a-f-]{36}$/i.test(uuid) ? uuid : undefined,
+      role: searchParams.get("role")?.slice(0, 30) || undefined,
       search: searchParams.get("search") || undefined,
-      limit: searchParams.get("limit") ? Number(searchParams.get("limit")) : undefined,
+      from: isoOrUndefined(searchParams.get("from")),
+      to: isoOrUndefined(searchParams.get("to")),
+      page: Number.isFinite(page) && page > 0 ? page : 1,
+      pageSize: Number.isFinite(pageSize) && pageSize > 0 ? pageSize : 25,
     });
-    return NextResponse.json({ success: true, data });
+    return NextResponse.json({ success: true, data: rows, total });
   } catch (error: unknown) {
     console.error("getAuditLogsController error:", error);
     return NextResponse.json({ success: false, error: getErrorMessage(error) }, { status: getStatusCode(error, 500) });

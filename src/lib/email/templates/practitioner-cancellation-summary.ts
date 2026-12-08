@@ -9,6 +9,10 @@ export type PractitionerCancellationSummaryInput = {
   action: string;
   reason?: string;
   appointments: { patientName: string; date: string; time: string; mode: string; emailed: boolean }[];
+  /** Overrides the default subject (written for availability changes). */
+  subject?: string;
+  /** Overrides the default footer, which says the slots are now closed. */
+  footerNote?: string;
 };
 
 /**
@@ -54,7 +58,7 @@ export function practitionerCancellationSummaryTemplate(
       </table>
       ${notEmailed > 0 ? `<p style="margin: 0 0 12px; font-size: 13px; color: #b45309;">${notEmailed} patient(s) have no email on file and were notified in the app only. You may want to call them.</p>` : ""}
     `,
-    footerNote: `Those time slots are now closed to new bookings. You can review or change your hours anytime on the Availability page in ${SITE_NAME}.`,
+    footerNote: input.footerNote ?? `Those time slots are now closed to new bookings. You can review or change your hours anytime on the Availability page in ${SITE_NAME}.`,
   });
 
   const text = [
@@ -72,7 +76,7 @@ export function practitionerCancellationSummaryTemplate(
   ].join("\n");
 
   return {
-    subject: `${SITE_NAME}: ${count} ${plural} cancelled after your availability change`,
+    subject: input.subject ?? `${SITE_NAME}: ${count} ${plural} cancelled after your availability change`,
     html,
     text,
   };

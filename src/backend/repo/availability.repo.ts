@@ -1,6 +1,7 @@
 import "server-only";
 
 import { createClient } from "@/shared/db/supabase.server";
+import { DOCTOR_CANCELLATION_LIKE, isDoctorCancellation } from "@/shared/appointments/doctor-cancellation";
 import {
   resolveDayPlan,
   checkTimeAgainstPlan,
@@ -361,7 +362,7 @@ export class AvailabilityRepository {
       // prescription doesn't keep blocking a time whose appointment was cancelled.
       supabase
         .from("appointments")
-        .select("patient_id, scheduled_time")
+        .select("patient_id, scheduled_time, cancellation_reason")
         .or(`practitioner_id.eq.${safeId},doctor_profile_id.eq.${safeId}`)
         .eq("scheduled_date", date)
         .eq("status", "cancelled"),
@@ -401,6 +402,7 @@ export class AvailabilityRepository {
         const start = timeToMinutes(match[1]);
         const wasCancelled = (cancelledAppointments ?? []).some(
           (a: any) =>
+            !isDoctorCancellation(a.cancellation_reason) &&
             a.patient_id === prescription.patient_id &&
             a.scheduled_time &&
             timeToMinutes(a.scheduled_time) === start,
@@ -418,8 +420,13 @@ export class AvailabilityRepository {
       );
     }
 
+    // A time the doctor cancelled stays blocked (like an in-clinic Close);
+    // only a patient's own cancellation reopens it for others.
+    const doctorCancelled = (cancelledAppointments ?? []).filter((row: any) =>
+      isDoctorCancellation(row.cancellation_reason),
+    );
     const bookedTimes = new Set(
-      (appointments ?? [])
+      [...(appointments ?? []), ...doctorCancelled]
         .map((row: any) => row.scheduled_time?.slice(0, 5))
         .filter((time: string | undefined): time is string =>
           Boolean(time),
@@ -828,6 +835,26 @@ export class AvailabilityRepository {
     }
   }
 
+  /** Current fee and slot settings, in the same units the settings form uses (rupees, minutes). */
+  static async getSettings(practitionerId: string): Promise<PractitionerSettingsInput | null> {
+    const supabase = await createClient();
+    const { data, error } = await supabase
+      .from("practitioners")
+      .select("base_video_fee, base_clinic_fee, slot_duration_min, buffer_min")
+      .eq("id", practitionerId)
+      .maybeSingle();
+    if (error || !data) {
+      if (error) console.error("[AvailabilityRepository] Settings fetch failed:", error.message);
+      return null;
+    }
+    return {
+      baseVideoFee: Math.round((data.base_video_fee ?? 0) / 100),
+      baseClinicFee: Math.round((data.base_clinic_fee ?? 0) / 100),
+      slotDurationMin: data.slot_duration_min ?? 0,
+      bufferMin: data.buffer_min ?? 0,
+    };
+  }
+
   static async getBlockedDates(
     practitionerId: string,
   ): Promise<BlockedDateRow[]> {
@@ -984,6 +1011,39 @@ export class AvailabilityRepository {
     const plan = resolveDayPlan(date, overrides.get(date), weekly);
     if (!checkTimeAgainstPlan(plan, time, duration).ok) {
       throw new Error("Slot is no longer available — the doctor has changed their availability for this day.");
+    }
+    await this.assertNotDoctorCancelled(practitionerId, date, time);
+  }
+
+  /**
+   * Times on `date` whose appointment the doctor cancelled ("HH:MM"). They
+   * stay blocked for every patient, like an in-clinic Close.
+   */
+  static async getDoctorCancelledTimes(practitionerId: string, date: string): Promise<Set<string>> {
+    if (!/^[0-9a-f-]{36}$/i.test(practitionerId)) return new Set();
+    const supabase = await createClient();
+    const { data, error } = await supabase
+      .from("appointments")
+      .select("scheduled_time")
+      .or(`practitioner_id.eq.${practitionerId},doctor_profile_id.eq.${practitionerId}`)
+      .eq("scheduled_date", date)
+      .eq("status", "cancelled")
+      .like("cancellation_reason", DOCTOR_CANCELLATION_LIKE);
+    if (error) {
+      console.error("[AvailabilityRepository] Doctor-cancelled times lookup failed:", error.message);
+      return new Set();
+    }
+    return new Set(
+      (data ?? [])
+        .map((row: { scheduled_time: string | null }) => row.scheduled_time?.slice(0, 5))
+        .filter((t): t is string => Boolean(t)),
+    );
+  }
+
+  static async assertNotDoctorCancelled(practitionerId: string, date: string, time: string): Promise<void> {
+    const held = await this.getDoctorCancelledTimes(practitionerId, date);
+    if (held.has(time.slice(0, 5))) {
+      throw new Error("Slot is no longer available — the doctor cancelled this time.");
     }
   }
 

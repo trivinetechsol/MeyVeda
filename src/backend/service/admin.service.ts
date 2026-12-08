@@ -6,6 +6,7 @@ import {
   type CreatePractitionerInput,
   type CreatePatientInput,
   type CreateClinicInput,
+  type AuditLogFilters,
 } from "../repo/admin.repo";
 import { AuthUser } from "@/shared/auth/auth.types";
 import { ForbiddenError } from "@/shared/api/api-error";
@@ -70,10 +71,7 @@ export class AdminService {
     await AdminRepository.updateOrderStatus(orderId, status, trackingNumber, logisticsPartner);
   }
 
-  static async getAuditLogs(
-    authUser: AuthUser,
-    filters: { module?: string; actorUserId?: string; search?: string; limit?: number },
-  ) {
+  static async getAuditLogs(authUser: AuthUser, filters: AuditLogFilters) {
     assertAdmin(authUser);
     return AdminRepository.getAuditLogs(filters);
   }

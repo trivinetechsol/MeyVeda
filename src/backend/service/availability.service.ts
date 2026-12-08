@@ -1,5 +1,6 @@
 import "server-only";
 
+import { doctorCancellationReason } from "@/shared/appointments/doctor-cancellation";
 import {
   AvailabilityRepository,
   type SlotView,
@@ -29,6 +30,20 @@ import {
 } from "@/shared/availability/schedule";
 import { withDrPrefix } from "@/shared/format/doctor-name";
 import { InAppNotifications } from "./in-app-notification.service";
+import { publicEmailLink } from "@/shared/config/email-links";
+import {
+  captureAvailability,
+  diffAvailability,
+  diffSettings,
+  type AvailabilityChangeItem,
+} from "./availability-audit";
+
+/** Before/after differences of a change, for the availability audit log. */
+export type AvailabilityAuditResult = {
+  practitionerId: string;
+  items: AvailabilityChangeItem[];
+  firstSetup: boolean;
+};
 
 /** What the doctor wants to change. Everything is optional. */
 export type AvailabilityChange = {
@@ -56,8 +71,7 @@ function displayDate(date: string): string {
 }
 
 function rebookUrl(): string | undefined {
-  const base = (process.env.APP_BASE_URL || process.env.NEXT_PUBLIC_APP_URL || "").trim().replace(/\/+$/, "");
-  return base ? `${base}/discover` : undefined;
+  return publicEmailLink("/discover");
 }
 
 function normaliseChange(change: AvailabilityChange): Required<AvailabilityChange> {
@@ -131,14 +145,20 @@ export class AvailabilityService {
     return AvailabilityRepository.getSchedules(practitionerId);
   }
 
-  static async updateMySchedules(authUser: AuthUser, schedules: ScheduleInput[]): Promise<void> {
+  static async updateMySchedules(authUser: AuthUser, schedules: ScheduleInput[]): Promise<AvailabilityAuditResult> {
     const practitionerId = await assertPractitioner(authUser);
+    const before = await captureAvailability(practitionerId, []);
     await AvailabilityRepository.replaceSchedules(practitionerId, schedules);
+    const after = await captureAvailability(practitionerId, []);
+    return { practitionerId, items: diffAvailability(before, after, []), firstSetup: before.weekly.length === 0 };
   }
 
-  static async updateMySettings(authUser: AuthUser, settings: PractitionerSettingsInput): Promise<void> {
+  static async updateMySettings(authUser: AuthUser, settings: PractitionerSettingsInput): Promise<AvailabilityAuditResult> {
     const practitionerId = await assertPractitioner(authUser);
+    const before = await AvailabilityRepository.getSettings(practitionerId);
     await AvailabilityRepository.updateSettings(practitionerId, settings);
+    const after = await AvailabilityRepository.getSettings(practitionerId);
+    return { practitionerId, items: diffSettings(before, after), firstSetup: false };
   }
 
   static async getMyBlockedDates(authUser: AuthUser): Promise<{ id: string; date: string; reason: string }[]> {
@@ -167,13 +187,18 @@ export class AvailabilityService {
 static async updateCalendarAvailability(
   authUser: AuthUser,
   availabilityData: CalendarAvailabilityRow[],
-): Promise<void> {
+): Promise<AvailabilityAuditResult> {
   const practitionerId = await assertPractitioner(authUser);
+  const dates = availabilityData.map((row) => row?.date).filter((d): d is string => typeof d === "string");
+  const before = await captureAvailability(practitionerId, dates);
 
   await AvailabilityRepository.updateCalendarAvailability(
     practitionerId,
     availabilityData,
   );
+
+  const after = await captureAvailability(practitionerId, dates);
+  return { practitionerId, items: diffAvailability(before, after, dates), firstSetup: false };
 }
 
   /* ---------------------------------------------------------------------- */
@@ -256,7 +281,7 @@ static async updateCalendarAvailability(
     authUser: AuthUser,
     rawChange: AvailabilityChange,
     options: { cancelConflicts?: boolean; cancelReason?: string; actionLabel?: string },
-  ): Promise<{ cancellation: CancellationResult; state: AvailabilityState }> {
+  ): Promise<{ cancellation: CancellationResult; state: AvailabilityState; audit: AvailabilityAuditResult }> {
     const practitionerId = await assertPractitioner(authUser);
     const change = normaliseChange(rawChange);
     const conflicts = await this.findConflicts(practitionerId, change);
@@ -267,6 +292,13 @@ static async updateCalendarAvailability(
         409,
       );
     }
+
+    // Snapshot for the audit log, taken just before anything is written.
+    const touchedDates = [...change.dates.map((d) => d.date), ...change.clearDates];
+    const [stateBefore, before] = await Promise.all([
+      AvailabilityRepository.getAvailabilityState(practitionerId),
+      captureAvailability(practitionerId, touchedDates),
+    ]);
 
     // First weekly edit: materialise the default for the untouched days.
     const currentWeekly = (await AvailabilityRepository.loadScheduleInputs(practitionerId, toIsoDate(new Date()), toIsoDate(new Date()))).weekly;
@@ -298,7 +330,16 @@ static async updateCalendarAvailability(
     await AvailabilityRepository.purgeOpenSlots(practitionerId);
     await AvailabilityRepository.markAvailabilityConfigured(practitionerId);
 
-    return { cancellation, state: await AvailabilityRepository.getAvailabilityState(practitionerId) };
+    const after = await captureAvailability(practitionerId, touchedDates);
+    return {
+      cancellation,
+      state: await AvailabilityRepository.getAvailabilityState(practitionerId),
+      audit: {
+        practitionerId,
+        items: diffAvailability(before, after, touchedDates),
+        firstSetup: !stateBefore.configured,
+      },
+    };
   }
 
   /**
@@ -309,8 +350,9 @@ static async updateCalendarAvailability(
   static async setAcceptingBookings(
     authUser: AuthUser,
     input: { accepting: boolean; cancelUpcoming?: boolean; cancelReason?: string },
-  ): Promise<{ cancellation: CancellationResult; state: AvailabilityState }> {
+  ): Promise<{ cancellation: CancellationResult; state: AvailabilityState; audit: AvailabilityAuditResult }> {
     const practitionerId = await assertPractitioner(authUser);
+    const stateBefore = await AvailabilityRepository.getAvailabilityState(practitionerId);
     await AvailabilityRepository.setAcceptingBookings(practitionerId, input.accepting);
 
     let cancellation: CancellationResult = { cancelled: 0, emailed: 0, failed: 0 };
@@ -326,7 +368,22 @@ static async updateCalendarAvailability(
         );
       }
     }
-    return { cancellation, state: await AvailabilityRepository.getAvailabilityState(practitionerId) };
+    const label = (accepting: boolean) => (accepting ? "Accepting bookings" : "Not accepting bookings");
+    const items: AvailabilityChangeItem[] =
+      stateBefore.acceptingBookings === input.accepting
+        ? []
+        : [{
+            scope: "bookings",
+            target: "Online bookings",
+            action: input.accepting ? "created" : "removed",
+            previous: label(stateBefore.acceptingBookings),
+            updated: label(input.accepting),
+          }];
+    return {
+      cancellation,
+      state: await AvailabilityRepository.getAvailabilityState(practitionerId),
+      audit: { practitionerId, items, firstSetup: false },
+    };
   }
 
   private static async cancelByPractitioner(
@@ -340,7 +397,7 @@ static async updateCalendarAvailability(
 
     const doctor = await AvailabilityRepository.getPractitionerContact(practitionerId);
     const patientReason = reason?.trim() || "";
-    const storedReason = `Cancelled by doctor: ${patientReason || appointments[0].conflictReason}`;
+    const storedReason = doctorCancellationReason(patientReason || appointments[0].conflictReason);
     const summary: { patientName: string; date: string; time: string; mode: string; emailed: boolean }[] = [];
 
     for (const appt of appointments) {

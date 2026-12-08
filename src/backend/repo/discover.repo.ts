@@ -1,9 +1,9 @@
 import { createClient } from "@/shared/db/supabase.server";
 import type { Practitioner } from "@/features/doctor/types/doctor.types";
-import { bookingMutex, toHHMM } from "./booking.repo";
+import { bookingMutex, releaseIfDoubleBooked, toHHMM } from "./booking.repo";
 import { resolveActiveFeeRupees, resolveConsultModes } from "@/lib/fee";
 import { ENABLE_VIDEO_CONSULTATION } from "@/lib/feature-flags";
-import { availabilityStateFromRow } from "./availability.repo";
+import { AvailabilityRepository, availabilityStateFromRow } from "./availability.repo";
 
 /**
  * Patients see every doctor who finished availability setup — including
@@ -333,7 +333,7 @@ export class DiscoverRepository {
     // `practitioner_id`) or this newer flow (sets both `doctor_profile_id`
     // and `practitioner_id`) — check both columns so a slot booked through
     // either path is correctly hidden here, regardless of which one created it.
-    const [{ data: bookedByProfile }, { data: bookedByPractitioner }] = await Promise.all([
+    const [{ data: bookedByProfile }, { data: bookedByPractitioner }, doctorCancelledTimes] = await Promise.all([
       supabase
         .from("appointments")
         .select("scheduled_time")
@@ -346,11 +346,14 @@ export class DiscoverRepository {
         .eq("practitioner_id", doctorId)
         .eq("scheduled_date", dateStr)
         .neq("status", "cancelled"),
+      // Times the doctor cancelled stay blocked (only patient cancels reopen).
+      AvailabilityRepository.getDoctorCancelledTimes(doctorId, dateStr),
     ]);
 
     const bookedTimes = new Set(
       [...(bookedByProfile ?? []), ...(bookedByPractitioner ?? [])].map((b) => b.scheduled_time?.slice(0, 5)),
     );
+    doctorCancelledTimes.forEach((t) => bookedTimes.add(t));
 
     // Check upcoming calls in prescriptions
     const { data: upcomingPrescriptions, error: ucErr } = await supabase
@@ -485,18 +488,26 @@ export class DiscoverRepository {
 
     try {
       // Validate if slot is already taken by appointment or upcoming call
+      // .limit(1): with .maybeSingle() alone, two or more existing bookings
+      // made the query error out (data = null) and the slot looked free.
+      const safeId = /^[0-9a-f-]{36}$/i.test(params.doctorProfileId)
+        ? params.doctorProfileId
+        : "00000000-0000-0000-0000-000000000000";
       const { data: existingAppt } = await supabase
         .from("appointments")
         .select("id")
-        .eq("doctor_profile_id", params.doctorProfileId)
+        .or(`practitioner_id.eq.${safeId},doctor_profile_id.eq.${safeId}`)
         .eq("scheduled_date", params.date)
         .eq("scheduled_time", formattedTime)
         .neq("status", "cancelled")
+        .limit(1)
         .maybeSingle();
 
       if (existingAppt) {
         throw new Error("Slot no longer available.");
       }
+
+      await AvailabilityRepository.assertNotDoctorCancelled(params.doctorProfileId, params.date, formattedTime);
 
       const { data: existingUpcoming } = await supabase
         .from("prescriptions")
@@ -528,6 +539,15 @@ export class DiscoverRepository {
         console.error("[DiscoverRepository] bookNewDoctorAppointment error:", apptError.message);
         throw apptError;
       }
+
+      const lostRace = await releaseIfDoubleBooked({
+        appointmentId: inserted.id,
+        practitionerId: params.doctorProfileId,
+        date: params.date,
+        time: formattedTime,
+      });
+      if (lostRace) throw new Error("Slot no longer available.");
+
       return { id: inserted.id };
     } finally {
       release();

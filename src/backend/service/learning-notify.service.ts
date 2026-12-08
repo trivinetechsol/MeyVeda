@@ -17,7 +17,7 @@ import { LearningCredentials as Cred, appBaseUrl, creditsLabel, formatIstDate, v
 
 /**
  * Learning notifications: an in-app notification (existing notifications table) plus an email (existing
- * send-email edge function, sent from the configured Gmail account, admin.meyveda@gmail.com). Every send is
+ * send-email edge function, sent from the configured Gmail account, admin.yurcore@gmail.com). Every send is
  * recorded in meyveda_learning_deliveries under a unique dedupe key, so page reloads, retries and concurrent
  * triggers never notify twice. Failures are recorded and can be retried by an admin; they never fail the
  * action that triggered them (publishing, completing a course, ...).

@@ -10,6 +10,7 @@ import {
   startClinicConsultController,
   markClinicArrivedController,
   closeArrivedClinicAppointmentController,
+  cancelVideoAppointmentController,
 } from "@/backend/controller/appointments.controller";
 
 import { withErrorHandler } from "@/backend/middleware/error.middleware";
@@ -64,6 +65,13 @@ export const PATCH = withErrorHandler(
 
     if (action === "close-arrived") {
       return closeArrivedClinicAppointmentController(
+        req,
+        appointmentId,
+      );
+    }
+
+    if (action === "cancel-video") {
+      return cancelVideoAppointmentController(
         req,
         appointmentId,
       );

@@ -1,6 +1,33 @@
 import { createClient } from "@/shared/db/supabase.server";
 import { invalidateAccountStatus } from "@/shared/auth/account-status";
 
+export type AuditLogFilters = {
+  module?: string;
+  actorUserId?: string;
+  role?: string;
+  search?: string;
+  /** ISO timestamps (inclusive). */
+  from?: string;
+  to?: string;
+  page?: number;
+  pageSize?: number;
+};
+
+export type AuditLogRow = {
+  id: string;
+  actor_user_id: string | null;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  patient_id: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  metadata: Record<string, any> | null;
+  created_at: string;
+  actor: { id: string; email: string | null; mobile: string | null; role: string } | null;
+  actor_name: string | null;
+};
+
 export type AdminDashboardStats = {
   totalPatients: number;
   totalPractitioners: number;
@@ -402,36 +429,102 @@ export class AdminRepository {
     }
   }
 
-  static async getAuditLogs(filters: {
-    module?: string;
-    actorUserId?: string;
-    search?: string;
-    limit?: number;
-  }): Promise<any[]> {
+  static async getAuditLogs(filters: AuditLogFilters): Promise<{ rows: AuditLogRow[]; total: number }> {
     const supabase = await createClient();
+    const pageSize = Math.min(Math.max(Math.trunc(filters.pageSize ?? 25), 1), 100);
+    const page = Math.max(Math.trunc(filters.page ?? 1), 1);
+    const from = (page - 1) * pageSize;
+
     let query = supabase
       .from("audit_logs")
-      .select("id, actor_user_id, action, entity_type, entity_id, patient_id, ip_address, user_agent, metadata, created_at, actor:users!audit_logs_actor_user_id_fkey ( id, email, mobile, role )")
+      .select(
+        "id, actor_user_id, action, entity_type, entity_id, patient_id, ip_address, user_agent, metadata, created_at, actor:users!audit_logs_actor_user_id_fkey ( id, email, mobile, role )",
+        { count: "exact" },
+      )
       .order("created_at", { ascending: false })
-      .limit(filters.limit ?? 200);
+      .range(from, from + pageSize - 1);
 
-    if (filters.module) {
-      query = query.eq("entity_type", filters.module);
-    }
-    if (filters.actorUserId) {
-      query = query.eq("actor_user_id", filters.actorUserId);
-    }
-    if (filters.search) {
-      query = query.ilike("action", `%${filters.search}%`);
+    if (filters.module) query = query.eq("entity_type", filters.module);
+    if (filters.actorUserId) query = query.eq("actor_user_id", filters.actorUserId);
+    if (filters.role) query = query.eq("metadata->>role", filters.role);
+    if (filters.from) query = query.gte("created_at", filters.from);
+    if (filters.to) query = query.lte("created_at", filters.to);
+
+    // Free-text search: action, module, the doctor named in the record, or the
+    // person who performed it (matched by name or email).
+    const term = filters.search?.replace(/[%,()*{}\\"']/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+    if (term) {
+      const actorIds = await this.findUserIdsByNameOrEmail(term);
+      const conditions = [
+        `action.ilike.%${term}%`,
+        `entity_type.ilike.%${term}%`,
+        `metadata->>doctorName.ilike.%${term}%`,
+      ];
+      if (actorIds.length > 0) conditions.push(`actor_user_id.in.(${actorIds.join(",")})`);
+      query = query.or(conditions.join(","));
     }
 
-    const { data, error } = await query;
+    const { data, error, count } = await query;
 
     if (error) {
       console.error("[AdminRepository] Error fetching audit logs:", error.message);
       throw new Error("Failed to fetch audit logs from database");
     }
-    return data ?? [];
+
+    const rows = (data ?? []) as any[];
+    const names = await this.getDisplayNamesForUsers(
+      rows.map((row) => row.actor_user_id).filter((id): id is string => Boolean(id)),
+    );
+
+    return {
+      rows: rows.map((row) => {
+        const actor = Array.isArray(row.actor) ? row.actor[0] ?? null : row.actor ?? null;
+        return {
+          ...row,
+          actor,
+          actor_name: (row.actor_user_id && names.get(row.actor_user_id)) || actor?.email || actor?.mobile || null,
+        };
+      }),
+      total: count ?? rows.length,
+    };
+  }
+
+  /** users.id values whose doctor / patient / assistant name or login email matches `term`. */
+  private static async findUserIdsByNameOrEmail(term: string): Promise<string[]> {
+    const supabase = await createClient();
+    const like = `%${term}%`;
+    const [users, practitioners, patients, assistants] = await Promise.all([
+      supabase.from("users").select("id").ilike("email", like).limit(50),
+      supabase.from("practitioners").select("user_id").ilike("full_name", like).limit(50),
+      supabase.from("patients").select("user_id").ilike("full_name", like).limit(50),
+      supabase.from("assistants").select("user_id").ilike("full_name", like).limit(50),
+    ]);
+    const ids = new Set<string>();
+    (users.data ?? []).forEach((r: any) => r.id && ids.add(r.id));
+    [practitioners, patients, assistants].forEach((res) =>
+      (res.data ?? []).forEach((r: any) => r.user_id && ids.add(r.user_id)),
+    );
+    return [...ids].filter((id) => /^[0-9a-f-]{36}$/i.test(id)).slice(0, 150);
+  }
+
+  /** Display names (doctor, assistant or patient full name) for a set of users.id values. */
+  private static async getDisplayNamesForUsers(userIds: string[]): Promise<Map<string, string>> {
+    const names = new Map<string, string>();
+    const ids = [...new Set(userIds)];
+    if (ids.length === 0) return names;
+    const supabase = await createClient();
+    const [practitioners, assistants, patients] = await Promise.all([
+      supabase.from("practitioners").select("user_id, full_name").in("user_id", ids),
+      supabase.from("assistants").select("user_id, full_name").in("user_id", ids),
+      supabase.from("patients").select("user_id, full_name").in("user_id", ids),
+    ]);
+    // Patient names first so a doctor/assistant name wins for the same account.
+    [patients, assistants, practitioners].forEach((res) =>
+      (res.data ?? []).forEach((r: any) => {
+        if (r.user_id && r.full_name?.trim()) names.set(r.user_id, r.full_name.trim());
+      }),
+    );
+    return names;
   }
 
   static async getClinics(): Promise<any[]> {

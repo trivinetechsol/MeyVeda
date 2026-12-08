@@ -1,5 +1,6 @@
 import { SITE_NAME, SITE_SHORT_CODE } from "@/shared/config/site";
 import "server-only";
+import { publicEmailLink } from "@/shared/config/email-links";
 
 import { randomUUID, createHmac } from "crypto";
 import { z } from "zod";
@@ -27,6 +28,8 @@ import {
   type MissedBy,
 } from "@/shared/appointments/attendance";
 import { InAppNotifications } from "./in-app-notification.service";
+import { AvailabilityRepository } from "../repo/availability.repo";
+import { doctorCancellationReason } from "@/shared/appointments/doctor-cancellation";
 
 /* -------------------------------------------------------------------------- */
 /*                                   Types                                    */
@@ -160,6 +163,15 @@ export const videoAppointmentIdParamSchema = z.object({
   appointmentId: z
     .string()
     .uuid("Invalid video appointment ID format"),
+});
+
+/** Body of PATCH ?action=cancel-video — the doctor's message to the patient. */
+export const cancelVideoAppointmentSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(5, "Please give the patient a short reason (at least 5 characters)")
+    .max(500, "Cancellation reason is too long"),
 });
 
 export const closeClinicAppointmentSchema = z.object({
@@ -674,6 +686,13 @@ export class AppointmentsService {
       );
     }
 
+    if (appointment.status === "in_session") {
+      throw new AppError(
+        "This consultation is already in progress and cannot be cancelled",
+        409,
+      );
+    }
+
     let authorized = false;
 
     if (isAdminRole(authUser)) {
@@ -717,9 +736,17 @@ export class AppointmentsService {
     // it must succeed or fail on its own. Everything below is a best-effort
     // side effect (notify/email); a transient failure there must not report
     // the cancellation itself as failed once the DB write above succeeded.
+    // Doctor-side cancellations (doctor or their assistant) are labelled as
+    // such, like the ones made from the Availability page, so the patient
+    // portal shows who cancelled.
+    const cancelledByPractitioner = isPractitionerRole(authUser);
+    const storedReason = cancelledByPractitioner
+      ? doctorCancellationReason(reason)
+      : reason.trim();
+
     await AppointmentsRepository.cancelAppointment(
       appointmentId,
-      reason.trim(),
+      storedReason,
     );
 
     if (isPatientRole(authUser)) {
@@ -735,7 +762,22 @@ export class AppointmentsService {
       }
     }
 
-    if (emailDetails) {
+    let patientEmailed = false;
+    if (emailDetails && cancelledByPractitioner) {
+      patientEmailed = await EmailService.sendAppointmentCancelledByPractitioner(
+        emailDetails.patientEmail,
+        {
+          patientName: emailDetails.patientName,
+          familyMemberName: emailDetails.familyMemberName,
+          practitionerName: emailDetails.practitionerName,
+          date: formatDisplayDate(emailDetails.scheduledDate),
+          time: formatTime(emailDetails.scheduledTime),
+          mode: emailDetails.mode,
+          reason: reason.trim(),
+          rebookUrl: publicEmailLink("/discover"),
+        },
+      );
+    } else if (emailDetails) {
       try {
         await EmailService.sendAppointmentCancelled(
           emailDetails.patientEmail,
@@ -757,7 +799,97 @@ export class AppointmentsService {
     }
 
     // Mirror of the cancellation email on the patient's Notifications page.
-    await InAppNotifications.appointmentCancelled(appointmentId, reason);
+    await InAppNotifications.appointmentCancelled(appointmentId, storedReason);
+
+    // Doctor-side cancellations also leave the doctor a receipt — email and
+    // Notifications page — like the in-clinic Close does.
+    if (cancelledByPractitioner && appointment.practitioner_id) {
+      try {
+        await this.notifyPractitionerOfOwnCancellation(
+          appointment.practitioner_id,
+          emailDetails,
+          reason.trim(),
+          patientEmailed,
+        );
+      } catch (err) {
+        console.error("Failed to send practitioner cancellation receipt:", err);
+      }
+    }
+  }
+
+  private static async notifyPractitionerOfOwnCancellation(
+    practitionerId: string,
+    details: Awaited<ReturnType<typeof AppointmentsRepository.getAppointmentEmailDetails>>,
+    reason: string,
+    patientEmailed: boolean,
+  ): Promise<void> {
+    if (!details) return;
+    const doctor = await AvailabilityRepository.getPractitionerContact(practitionerId);
+    const modeText = details.mode === "video" ? "video consultation" : "appointment";
+    const row = {
+      patientName: details.familyMemberName || details.patientName,
+      date: formatDisplayDate(details.scheduledDate),
+      time: formatTime(details.scheduledTime),
+      mode: details.mode,
+      emailed: patientEmailed,
+    };
+    const action = `you cancelled a ${modeText} from your dashboard`;
+    const footerNote =
+      "This time stays blocked, so no other patient can book it. You can review your schedule anytime on your dashboard.";
+
+    await Promise.all([
+      doctor.email
+        ? EmailService.sendPractitionerCancellationSummary(doctor.email, {
+            practitionerName: doctor.name,
+            action,
+            reason: reason || undefined,
+            appointments: [row],
+            subject: `${SITE_NAME}: ${details.mode === "video" ? "Video consultation" : "Appointment"} cancelled — ${row.patientName}, ${row.date} ${row.time}`,
+            footerNote,
+          })
+        : Promise.resolve(),
+      InAppNotifications.practitionerCancellationSummary({
+        practitionerUserId: doctor.userId,
+        action: `You cancelled a ${modeText} from your dashboard`,
+        reason: reason || undefined,
+        appointments: [row],
+      }),
+    ]);
+  }
+
+  /**
+   * The practitioner's side (doctor or assistant) cancels a video
+   * consultation from the dashboard — the video equivalent of closing an
+   * in-clinic appointment. Runs the same cancellation as everywhere else
+   * (ownership + status checks, slot freed, patient emailed and notified).
+   */
+  static async cancelVideoByPractitioner(
+    authUser: AuthUser,
+    appointmentId: string,
+    reason: string,
+  ): Promise<void> {
+    if (!isPractitionerRole(authUser)) {
+      throw new AppError(
+        "Only the practitioner's team can cancel a video consultation here",
+        403,
+      );
+    }
+
+    const appointment =
+      await AppointmentsRepository.getAppointmentById(appointmentId);
+
+    if (!appointment) {
+      throw new AppError("Appointment not found", 404);
+    }
+
+    if ((appointment as { mode?: string }).mode !== "video") {
+      throw new AppError(
+        "Only video consultations can be cancelled this way",
+        409,
+      );
+    }
+
+    await this.cancelAppointment(authUser, appointmentId, reason);
   }
 
   /**

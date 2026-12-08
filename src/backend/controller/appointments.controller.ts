@@ -7,6 +7,7 @@ import {
   cancelAppointmentSchema,
   appointmentIdParamSchema,
   closeClinicAppointmentSchema,
+  cancelVideoAppointmentSchema,
   videoAppointmentIdParamSchema,
   updateVideoStatusSchema,
 } from "../service/appointments.service";
@@ -339,6 +340,76 @@ export async function closeArrivedClinicAppointmentController(
   return apiSuccess(
     null,
     "Appointment closed",
+  );
+}
+
+/**
+ * PATCH /api/appointments?action=cancel-video&appointmentId=...
+ *
+ * The doctor (or their assistant) cancels a video consultation from the
+ * dashboard. Uses APPOINTMENTS_UPDATE — the permission the practitioner's
+ * team holds (APPOINTMENTS_DELETE is for patients cancelling their own
+ * bookings). Ownership is checked in the service.
+ *
+ * Body: { "reason": "Message to the patient" }
+ */
+export async function cancelVideoAppointmentController(
+  req: NextRequest,
+  appointmentId: string,
+) {
+  const auth = await requireAuth(req);
+
+  requirePermission(
+    auth,
+    PERMISSIONS.APPOINTMENTS_UPDATE,
+  );
+
+  const parsedParams =
+    appointmentIdParamSchema.safeParse({
+      id: appointmentId,
+    });
+
+  if (!parsedParams.success) {
+    throw new ValidationError(
+      "Invalid appointment ID",
+      parsedParams.error.format(),
+    );
+  }
+
+  const body: unknown = await req.json().catch(() => null);
+
+  const parsedBody =
+    cancelVideoAppointmentSchema.safeParse(body);
+
+  if (!parsedBody.success) {
+    throw new ValidationError(
+      parsedBody.error.issues[0]?.message ?? "Invalid cancellation reason",
+      parsedBody.error.format(),
+    );
+  }
+
+  await AppointmentsService.cancelVideoByPractitioner(
+    auth,
+    parsedParams.data.id,
+    parsedBody.data.reason,
+  );
+
+  await writeAuditLog({
+    userId: auth.id,
+    role: auth.role,
+    action: "cancel_video_consultation",
+    module: "appointments",
+    recordId: parsedParams.data.id,
+    ipAddress: getRequestIp(req),
+    userAgent: getRequestUserAgent(req),
+    metadata: {
+      reason: parsedBody.data.reason,
+    },
+  });
+
+  return apiSuccess(
+    null,
+    "Video consultation cancelled",
   );
 }
 

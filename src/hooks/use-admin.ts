@@ -145,15 +145,29 @@ export type AuditLogEntry = {
   metadata: Record<string, any> | null;
   created_at: string;
   actor: { id: string; email: string | null; mobile: string | null; role: string } | null;
+  /** Doctor / assistant / patient full name of the actor, when known. */
+  actor_name: string | null;
 };
 
-export function useAdminAuditLogs(filters: { module?: string; search?: string } = {}) {
-  return useQuery<AuditLogEntry[]>(async () => {
+export type AuditLogFilters = {
+  module?: string;
+  role?: string;
+  search?: string;
+  /** ISO timestamps, inclusive. */
+  from?: string;
+  to?: string;
+  page?: number;
+  pageSize?: number;
+};
+
+export function useAdminAuditLogs(filters: AuditLogFilters = {}) {
+  return useQuery<{ rows: AuditLogEntry[]; total: number }>(async () => {
     const params = new URLSearchParams();
-    if (filters.module) params.set("module", filters.module);
-    if (filters.search) params.set("search", filters.search);
+    Object.entries(filters).forEach(([key, value]) => {
+      if (value !== undefined && value !== "") params.set(key, String(value));
+    });
     const qs = params.toString();
-    const response = await apiClient<{ data: AuditLogEntry[] }>(`/api/admin/audit-logs${qs ? `?${qs}` : ""}`);
-    return response.data;
-  }, [filters.module, filters.search]);
+    const response = await apiClient<{ data: AuditLogEntry[]; total?: number }>(`/api/admin/audit-logs${qs ? `?${qs}` : ""}`);
+    return { rows: response.data ?? [], total: response.total ?? (response.data ?? []).length };
+  }, [filters.module, filters.role, filters.search, filters.from, filters.to, filters.page, filters.pageSize]);
 }

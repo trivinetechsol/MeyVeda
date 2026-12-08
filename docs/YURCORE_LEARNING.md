@@ -98,7 +98,7 @@ Course page: after the content, the course **Feedback** module (when enabled; un
 | Target cannot go below the admin minimum; stored per (learner, credit year) | `LearningProfileService` |
 
 ### Emails and in-app notifications
-Sent through the existing `send-email` edge function (Gmail SMTP). Set its secrets so mail is sent **from admin.meyveda@gmail.com**: `GMAIL_USER=admin.meyveda@gmail.com` and `GMAIL_APP_PASSWORD=<Google app password>` (Supabase → Edge Functions → Secrets; never in the repo or `NEXT_PUBLIC_*`). Each email also creates a row in the existing `notifications` table (type `learning`, deep link to the course / certificate / profile).
+Sent through the existing `send-email` edge function (Gmail SMTP). Set its secrets so mail is sent **from admin.yurcore@gmail.com**: `GMAIL_USER=admin.yurcore@gmail.com` and `GMAIL_APP_PASSWORD=<Google app password>` (Supabase → Edge Functions → Secrets; never in the repo or `NEXT_PUBLIC_*`). Each email also creates a row in the existing `notifications` table (type `learning`, deep link to the course / certificate / profile).
 - **New course** — when a course is published (or made visible in Moodle) to learners whose interests include one of its categories; once per learner per course.
 - **Course completed** — after the certificate is issued; links to `/pro/learning/certificates?download=<id>` and the public verify page.
 - **Target met** — once per learner, credit year and target value.

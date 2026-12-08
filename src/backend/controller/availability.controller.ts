@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { AvailabilityService } from "../service/availability.service";
 import { requireAuth } from "@/shared/auth/require-auth";
-import { auditRequest } from "@/shared/security/audit-log";
+import { recordAvailabilityAudit } from "../service/availability-audit";
 import { AppError } from "@/shared/api/api-error";
 import { publicErrorMessage } from "@/shared/api/public-error";
 
@@ -190,10 +190,11 @@ export async function updateMySchedulesController(
       );
     }
 
-    await AvailabilityService.updateMySchedules(
+    const audit = await AvailabilityService.updateMySchedules(
       authUser,
       body.schedules,
     );
+    await recordAvailabilityAudit(req, authUser, audit);
 
     return NextResponse.json({
       success: true,
@@ -230,19 +231,14 @@ export async function updateMySettingsController(
       );
     }
 
-    await AvailabilityService.updateMySettings(
+    const audit = await AvailabilityService.updateMySettings(
       authUser,
       body,
     );
-    auditRequest(req, authUser, {
-      action: "update_practitioner_settings",
-      module: "availability",
-      metadata: {
-        baseVideoFee: body.baseVideoFee,
-        baseClinicFee: body.baseClinicFee,
-        slotDurationMin: body.slotDurationMin,
-        bufferMin: body.bufferMin,
-      },
+    await recordAvailabilityAudit(req, authUser, {
+      ...audit,
+      action: audit.items.length > 0 ? "update_practitioner_settings" : undefined,
+      changeType: "updated",
     });
 
     return NextResponse.json({
@@ -371,10 +367,11 @@ export async function updateCalendarAvailabilityController(
       );
     }
 
-    await AvailabilityService.updateCalendarAvailability(
+    const audit = await AvailabilityService.updateCalendarAvailability(
       authUser,
       availabilityData,
     );
+    await recordAvailabilityAudit(req, authUser, audit);
 
     return NextResponse.json({
       success: true,
@@ -434,12 +431,14 @@ export async function updateMyAvailabilityStateController(req: NextRequest) {
       cancelUpcoming: body.cancelUpcoming === true,
       cancelReason: typeof body.cancelReason === "string" ? body.cancelReason.slice(0, 500) : undefined,
     });
-    auditRequest(req, authUser, {
+    const { audit, ...result } = data;
+    await recordAvailabilityAudit(req, authUser, {
+      ...audit,
       action: body.accepting ? "start_accepting_bookings" : "stop_accepting_bookings",
-      module: "availability",
-      metadata: { cancelUpcoming: body.cancelUpcoming === true, cancelled: data.cancellation.cancelled },
+      changeType: body.accepting ? "created" : "removed",
+      extra: { cancelUpcoming: body.cancelUpcoming === true, cancelledAppointments: data.cancellation.cancelled },
     });
-    return NextResponse.json({ success: true, data });
+    return NextResponse.json({ success: true, data: result });
   } catch (error: unknown) {
     return errorResponse("updateMyAvailabilityStateController", error, 400);
   }
@@ -502,16 +501,12 @@ export async function saveAvailabilityChangeController(req: NextRequest) {
       cancelReason: typeof body.cancelReason === "string" ? body.cancelReason.slice(0, 500) : undefined,
       actionLabel: typeof body.actionLabel === "string" ? body.actionLabel.slice(0, 200) : undefined,
     });
-    auditRequest(req, authUser, {
-      action: "update_availability",
-      module: "availability",
-      metadata: {
-        dates: (body.change.dates ?? []).length,
-        weekly: (body.change.weekly ?? []).length,
-        cancelled: data.cancellation.cancelled,
-      },
+    const { audit, ...result } = data;
+    await recordAvailabilityAudit(req, authUser, {
+      ...audit,
+      extra: { cancelledAppointments: data.cancellation.cancelled },
     });
-    return NextResponse.json({ success: true, data });
+    return NextResponse.json({ success: true, data: result });
   } catch (error: unknown) {
     return errorResponse("saveAvailabilityChangeController", error, 400);
   }

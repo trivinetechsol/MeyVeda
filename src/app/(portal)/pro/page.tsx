@@ -27,6 +27,7 @@ import { useQuery } from "@/hooks/useQuery";
 import { cn } from "@/lib/utils";
 import type { QueuePatient, QueueStatus } from "@/lib/types";
 import { apiClient } from "@/shared/api/api-client";
+import { toast } from "react-hot-toast";
 import { MISSED_BY_LABEL_FOR_DOCTOR, type ClinicCloseReason } from "@/shared/appointments/attendance";
 import { useAvailabilityState } from "@/hooks/use-availability";
 import { AcceptingBookingsSwitch } from "@/components/availability/AvailabilityDialogs";
@@ -246,6 +247,47 @@ export default function ProDashboardPage() {
     }
   };
 
+  // Cancelling a video consultation that hasn't started (the video
+  // equivalent of closing an in-clinic appointment). Uses the same
+  // cancellation endpoint as the rest of the app, so the slot is freed and
+  // the patient is emailed and notified.
+  const [cancellingVideo, setCancellingVideo] = useState<QueuePatient | null>(null);
+  const [videoCancelReason, setVideoCancelReason] = useState("");
+  const [isCancellingVideo, setIsCancellingVideo] = useState(false);
+  const [videoCancelError, setVideoCancelError] = useState<string | null>(null);
+
+  const openVideoCancel = (patient: QueuePatient) => {
+    setVideoCancelReason("");
+    setVideoCancelError(null);
+    setCancellingVideo(patient);
+  };
+
+  const cancelVideoAppointment = async () => {
+    if (!cancellingVideo) return;
+    const reason = videoCancelReason.trim();
+    if (reason.length < 5) {
+      setVideoCancelError("Please give the patient a short reason (at least 5 characters).");
+      return;
+    }
+    setIsCancellingVideo(true);
+    setVideoCancelError(null);
+    try {
+      await apiClient(
+        `/api/appointments?action=cancel-video&appointmentId=${encodeURIComponent(cancellingVideo.appointmentId)}`,
+        { method: "PATCH", body: JSON.stringify({ reason }) },
+      );
+      setCancellingVideo(null);
+      toast.success("Video consultation cancelled. The patient has been notified.");
+      refetchQueue();
+      refetchUpcoming();
+    } catch (cancelError) {
+      setVideoCancelError(cancelError instanceof Error ? cancelError.message : "Unable to cancel this consultation");
+      refetchQueue();
+    } finally {
+      setIsCancellingVideo(false);
+    }
+  };
+
   // Reception marks an in-clinic patient as arrived: they then wait for the
   // doctor and are no longer missed at the slot cutoff.
   const markArrived = async (patient: QueuePatient) => {
@@ -315,7 +357,7 @@ export default function ProDashboardPage() {
   );
 
   // ── Upcoming appointments (today + future) ──────────────────────────────────
-  const { data: rawUpcoming, loading: upcomingLoading } =
+  const { data: rawUpcoming, loading: upcomingLoading, refetch: refetchUpcoming } =
     usePractitionerUpcomingAppointments(practitioner?.id);
   const slotDurationMin = practitioner?.slotDuration ?? 20;
   const bufferMin = practitioner?.bufferMin ?? 0;
@@ -797,12 +839,22 @@ export default function ProDashboardPage() {
                                   {(isPending || patient.status === "in-session") && (
                                       <div className="flex gap-2">
                                         {selectedDate !== todayStr && patient.status !== "in-session" ? (
-                                          <span
-                                            className="inline-flex items-center justify-center rounded-xl border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-400 bg-gray-50 cursor-not-allowed"
-                                            aria-disabled="true"
-                                          >
-                                            Consult
-                                          </span>
+                                          <div className="flex items-center gap-2">
+                                            <span
+                                              className="inline-flex items-center justify-center rounded-xl border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-400 bg-gray-50 cursor-not-allowed"
+                                              aria-disabled="true"
+                                            >
+                                              Consult
+                                            </span>
+                                            {patient.mode === "video" && patient.status === "waiting" && selectedDate > todayStr && (
+                                              <button
+                                                onClick={() => openVideoCancel(patient)}
+                                                className="inline-flex items-center justify-center rounded-xl border border-red-200 px-4 py-2 text-sm font-semibold text-red-600 transition-colors hover:bg-red-50"
+                                              >
+                                                Cancel
+                                              </button>
+                                            )}
+                                          </div>
                                         ) : (
                                           <div className="flex items-center gap-2">
                                             {patient.mode === "video" && (
@@ -844,6 +896,14 @@ export default function ProDashboardPage() {
                                                 className="inline-flex items-center justify-center rounded-xl border border-red-200 px-4 py-2 text-sm font-semibold text-red-600 transition-colors hover:bg-red-50"
                                               >
                                                 Close
+                                              </button>
+                                            )}
+                                            {patient.mode === "video" && patient.status === "waiting" && (
+                                              <button
+                                                onClick={() => openVideoCancel(patient)}
+                                                className="inline-flex items-center justify-center rounded-xl border border-red-200 px-4 py-2 text-sm font-semibold text-red-600 transition-colors hover:bg-red-50"
+                                              >
+                                                Cancel
                                               </button>
                                             )}
                                           </div>
@@ -1027,6 +1087,49 @@ export default function ProDashboardPage() {
           </>
         )}
       </div>
+
+      {cancellingVideo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-labelledby="cancel-video-title">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+            <h3 id="cancel-video-title" className="text-lg font-bold text-gray-900">Cancel this video consultation?</h3>
+            <p className="mt-1 text-sm text-gray-600">
+              {cancellingVideo.name}&apos;s video consultation at {cancellingVideo.time} will be cancelled. The patient will be
+              emailed and notified in the app, you&apos;ll get a copy, and this time stays blocked so no other patient can book it.
+            </p>
+
+            <label className="mt-4 block">
+              <span className="text-sm font-semibold text-gray-900">Message to the patient</span>
+              <textarea
+                value={videoCancelReason}
+                onChange={(e) => setVideoCancelReason(e.target.value)}
+                maxLength={500}
+                rows={3}
+                autoFocus
+                placeholder="e.g. I'm unavailable at this time, please book another slot."
+                className="mt-1.5 w-full resize-none rounded-xl border border-gray-200 px-3 py-2 text-sm outline-none focus:border-indigo-300 focus:ring-2 focus:ring-indigo-100"
+              />
+            </label>
+            {videoCancelError && <p className="mt-2 text-sm text-red-600">{videoCancelError}</p>}
+
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                onClick={() => setCancellingVideo(null)}
+                disabled={isCancellingVideo}
+                className="rounded-xl border border-gray-200 px-4 py-2 text-sm font-semibold text-gray-700 transition-colors hover:bg-gray-50 disabled:opacity-50"
+              >
+                Keep appointment
+              </button>
+              <button
+                onClick={() => void cancelVideoAppointment()}
+                disabled={isCancellingVideo}
+                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
+              >
+                {isCancellingVideo ? "Cancelling…" : "Cancel consultation"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {closingPatient && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true">
